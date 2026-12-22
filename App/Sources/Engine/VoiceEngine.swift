@@ -67,6 +67,13 @@ final class VoiceEngine {
             AudioDevices.setBufferFrameSize(output, config.ioBufferFrames)
         }
 
+        defer {
+            if !isRunning, let shm {
+                hush_rt_set_shm(rt, nil)
+                self.shm = nil
+                hush_app_release_writer(shm, Self.pid)
+            }
+        }
         let unit = try Self.makeUnit(kAudioUnitSubType_VoiceProcessingIO)
         do {
             var one: UInt32 = 1
@@ -113,11 +120,12 @@ final class VoiceEngine {
     func stop() {
         guard let unit = vpUnit else { return }
         hush_rt_set_shm(rt, nil)
+        AudioOutputUnitStop(unit)
         if let shm {
             hush_app_stop(shm)   // driver goes silent right away
             hush_app_release_writer(shm, Self.pid)
         }
-        AudioOutputUnitStop(unit)
+        self.shm = nil
         AudioUnitUninitialize(unit)
         AudioComponentInstanceDispose(unit)
         vpUnit = nil

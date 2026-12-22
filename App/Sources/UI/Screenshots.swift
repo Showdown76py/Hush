@@ -82,7 +82,7 @@ enum Screenshots {
             }
         }
         save("guide", AppGuideView().padding(28).frame(width: 580))
-        save("settings", SettingsView())
+        save("settings", SettingsView().environmentObject(GlobalShortcuts()))
         exit(0)
     }
 }

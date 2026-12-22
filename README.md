@@ -80,6 +80,14 @@ sudo rm -rf /Library/Audio/Plug-Ins/HAL/Hush.driver && sudo killall coreaudiod
 - **Always on**: the cleanup runs all the time.
 - **Off**: Hush passes your microphone through untouched, so you can switch the cleanup off without changing
   microphones in your app.
+- **Mute** silences Hush Microphone and stays on across restarts. Apps using other microphones still hear them.
+
+**⌥ ⇧ M** toggles mute. **⌥ ⇧ H** toggles cleanup. **⌥ ⇧ T** opens the voice test. Run it outside a call to
+compare two consecutive five-second clips. Clips stay in memory until you close the test. You can disable
+global shortcuts in Settings → General.
+
+With your headphones selected as the output, open Settings → Audio to use the Mac microphone or pause cleanup
+for that output. Switching outputs restores your usual settings. Hush remembers automatic gain per microphone.
 
 The menu shows two meters: what your microphone hears and what apps receive. Play music and you'll see the first
 one move while the second stays quiet.
