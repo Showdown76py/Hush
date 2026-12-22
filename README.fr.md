@@ -207,12 +207,11 @@ voix quand vous parlez par-dessus la musique. Nous en avons conclu que le traite
 
 ## Pour les développeurs
 
-Il vous faut Xcode 26 ou plus récent (Liquid Glass et l'icône `.icon`) et [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+Il vous faut Xcode 26 ou plus récent (Liquid Glass et l'icône `.icon`) ; le script récupère la version épinglée de [XcodeGen](https://github.com/yonaskolb/XcodeGen).
 
 ```bash
-brew install xcodegen
 scripts/fetch-sparkle.sh          # télécharge Sparkle et vérifie son SHA-256
-xcodegen generate                 # régénère Hush.xcodeproj à partir de project.yml
+scripts/xcodegen.sh generate      # régénère Hush.xcodeproj à partir de project.yml
 open Hush.xcodeproj
 ```
 

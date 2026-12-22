@@ -197,12 +197,11 @@ the music. So we concluded that Apple's voice processing was better in this case
 
 ## For developers
 
-You need Xcode 26 or later (Liquid Glass and the `.icon` app icon) and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+You need Xcode 26 or later (Liquid Glass and the `.icon` app icon); the project wrapper downloads the pinned [XcodeGen](https://github.com/yonaskolb/XcodeGen) version.
 
 ```bash
-brew install xcodegen
 scripts/fetch-sparkle.sh          # downloads Sparkle, checks its SHA-256
-xcodegen generate                 # rebuilds Hush.xcodeproj from project.yml
+scripts/xcodegen.sh generate      # rebuilds Hush.xcodeproj from project.yml
 open Hush.xcodeproj
 ```
 

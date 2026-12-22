@@ -38,7 +38,7 @@ step() { printf '\n\033[1m▸ %s\033[0m\n' "$*"; }
 
 step "Préparation (Hush $VERSION, build $BUILD_NUMBER)"
 "$ROOT/scripts/fetch-sparkle.sh"
-command -v xcodegen >/dev/null && xcodegen generate --quiet
+"$ROOT/scripts/xcodegen.sh" generate --quiet
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
