@@ -188,12 +188,12 @@ OSStatus hush_rt_vp_input(void *refCon, AudioUnitRenderActionFlags *flags, const
     abl.mBuffers[0].mDataByteSize = frames * sizeof(float);
     abl.mBuffers[0].mData = rt->vpScratch;
     OSStatus err = AudioUnitRender(rt->vpUnit, flags, ts, bus, frames, &abl);
-    atomic_fetch_add_explicit(&rt->vpCallbacks, 1, memory_order_relaxed);
     if (err != noErr) {
         atomic_fetch_add_explicit(&rt->vpErrors, 1, memory_order_relaxed);
         atomic_store_explicit(&rt->lastError, err, memory_order_relaxed);
         return err;
     }
+    atomic_fetch_add_explicit(&rt->vpCallbacks, 1, memory_order_relaxed);
     if (atomic_exchange_explicit(&rt->driftResetPending, 0, memory_order_acquire)) hush_drift_reset(&rt->drift);
     if (atomic_exchange_explicit(&rt->agcResetPending, 0, memory_order_acquire))
         hush_agc_init(&rt->agc, 48000.0f, atomic_load_explicit(&rt->agcResetGainDB, memory_order_relaxed));

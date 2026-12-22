@@ -181,7 +181,8 @@ private struct InstallStep: View {
     }
 }
 
-private struct TestStep: View {
+struct TestStep: View {
+    var standalone = false
     let next: () -> Void
     @EnvironmentObject private var controller: EngineController
     @StateObject private var test = BeforeAfterTest()
@@ -197,9 +198,14 @@ private struct TestStep: View {
                     Text("The test couldn’t record. Check that the microphone is allowed, then try again.")
                         .foregroundStyle(.orange).multilineTextAlignment(.center)
                 }
-                Button("Start the test") { Task { await test.run(controller: controller) } }
+                Button("Start the test") { test.start(controller: controller) }
                     .hushGlassButton(prominent: true).controlSize(.large).keyboardShortcut(.defaultAction)
-                Button("Skip", action: next).buttonStyle(.link)
+                    .disabled(blocked)
+                if blocked {
+                    Text("Unmute Hush, connect a microphone and close any app using Hush Microphone.")
+                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+                Button(standalone ? "Close" : "Skip", action: next).buttonStyle(.link)
             case .warmingUp(let remaining):
                 Text("Start talking… \(remaining)").font(.title2.monospacedDigit())
             case .recordingWith, .recordingWithout:
@@ -212,20 +218,34 @@ private struct TestStep: View {
             case .done:
                 HStack(spacing: 16) {
                     PlayCard(title: "Without Hush", subtitle: "What your friends heard before",
-                             symbol: "speaker.wave.3", isPlaying: test.playing == .without) { test.play(.without) }
+                             symbol: "speaker.wave.3", peaks: test.clips[.without]?.peaks ?? [], isPlaying: test.playing == .without) { test.play(.without) }
                     PlayCard(title: "With Hush", subtitle: "What they hear now",
-                             symbol: "sparkles", isPlaying: test.playing == .with) { test.play(.with) }
+                             symbol: "sparkles", peaks: test.clips[.with]?.peaks ?? [], isPlaying: test.playing == .with) { test.play(.with) }
                 }
+                .disabled(controller.clientCount > 0)
                 HStack {
-                    Button("Try again") { Task { await test.run(controller: controller) } }
+                    Button("Try again") { test.start(controller: controller) }
                         .hushGlassButton()
-                    Button("Continue") { test.stopPlayback(); next() }
+                        .disabled(blocked)
+                    Button(standalone ? "Close" : "Continue") { test.cancel(); next() }
                         .hushGlassButton(prominent: true).keyboardShortcut(.defaultAction)
                 }
                 .controlSize(.large)
             }
+            switch test.phase {
+            case .warmingUp, .recordingWith, .recordingWithout:
+                Button("Cancel") { test.cancel() }.keyboardShortcut(.cancelAction)
+            default: EmptyView()
+            }
         }
-        .onDisappear { test.stopPlayback() }
+        .onDisappear { test.cancel() }
+        .onChange(of: controller.selectedSource?.id) { test.cancel() }
+        .onChange(of: controller.muted) { if controller.muted { test.cancel() } }
+        .onChange(of: controller.clientCount) { if controller.clientCount > 0 { test.stopPlayback() } }
+    }
+
+    private var blocked: Bool {
+        controller.muted || controller.testing || controller.clientCount > 0 || controller.selectedSource == nil
     }
 }
 
@@ -233,6 +253,7 @@ private struct PlayCard: View {
     let title: LocalizedStringKey
     let subtitle: LocalizedStringKey
     let symbol: String
+    let peaks: [Float]
     let isPlaying: Bool
     let action: () -> Void
 
@@ -244,6 +265,8 @@ private struct PlayCard: View {
                     .symbolEffect(.variableColor.iterative, isActive: isPlaying)
                     .frame(height: 34)
                 Text(title).font(.headline)
+                WaveStrip(peaks: peaks, color: isPlaying ? .accentColor : .secondary)
+                    .frame(width: 146, height: 24)
                 Text(subtitle).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             .frame(width: 190, height: 130)

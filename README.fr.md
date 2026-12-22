@@ -83,6 +83,17 @@ sudo rm -rf /Library/Audio/Plug-Ins/HAL/Hush.driver && sudo killall coreaudiod
   un appel par exemple. Le reste du temps, votre Mac sonne normalement.
 - **Toujours actif** : le nettoyage tourne en permanence.
 - **Désactivé** : Hush transmet votre micro tel quel. Vous coupez le nettoyage sans changer de micro dans votre app.
+- **Muet** coupe le son envoyé à « Hush Microphone » et reste actif après redémarrage. Les apps qui utilisent
+  directement un autre micro continuent à le recevoir.
+
+**⌥ ⇧ M** coupe ou réactive le micro virtuel. **⌥ ⇧ H** suspend ou reprend le nettoyage.
+**⌥ ⇧ T** ouvre le test vocal. Lancez-le hors appel pour comparer deux extraits successifs de cinq secondes.
+Les extraits restent en mémoire et sont effacés à la fermeture du test. Les raccourcis se désactivent dans
+Réglages → Général.
+
+Avec le casque sélectionné comme sortie, ouvrez Réglages → Audio. Vous pouvez choisir le micro du Mac et
+suspendre le nettoyage pour cette sortie. Hush retrouve vos réglages habituels quand vous changez de sortie.
+Le gain automatique est mémorisé séparément pour chaque micro.
 
 Le menu affiche deux vumètres : ce que capte votre micro et ce que reçoivent les apps. Lancez de la musique : le
 premier bouge, le second reste calme.

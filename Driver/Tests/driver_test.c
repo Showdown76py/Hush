@@ -156,6 +156,22 @@ static void TestIO(void) {
     Read(buf, 512);
     CHECK(ring_fill(&s->ring) <= 1024 + 512, "recalage après retard (fill=%llu)", (unsigned long long)ring_fill(&s->ring));
 
+    // mute must take effect even with unread speech in the ring
+    CHECK(ring_fill(&s->ring) >= 512, "audio en attente avant coupure");
+    hush_app_stop(s);
+    for (int k = 0; k < 3; k++) {
+        Read(buf, 512);
+        silent = 1;
+        for (int i = 0; i < 512; i++) silent &= buf[i] == 0;
+        CHECK(silent, "silence immédiat en mode muet");
+    }
+    for (int i = 0; i < 480; i++) block[i] = 0.25f;
+    for (int k = 0; k < 4; k++) hush_app_write(s, block, 480, mach_absolute_time());
+    Read(buf, 512);
+    int resumed = 1;
+    for (int i = 0; i < 512; i++) resumed &= buf[i] == 0.25f;
+    CHECK(resumed, "reprise du flux après coupure");
+
     CHECK(Hush_StopIO(gDriverRef, kObjectID_Device, 1) == noErr, "StopIO");
     CHECK(atomic_load(&s->clientsRunning) == 0, "clientsRunning après StopIO");
 }

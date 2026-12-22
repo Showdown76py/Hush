@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct HushApp: App {
     @StateObject private var controller = EngineController()
+    @StateObject private var shortcuts = GlobalShortcuts()
     private let updates = UpdateController()
 
     init() {
@@ -19,6 +20,7 @@ struct HushApp: App {
                 .environmentObject(updates)
         } label: {
             MenuBarLabel()
+                .environmentObject(shortcuts)
                 .environmentObject(controller)
         }
         .menuBarExtraStyle(.window)
@@ -39,8 +41,14 @@ struct HushApp: App {
         .windowResizability(.contentSize)
         .defaultPosition(.center)
 
+        Window(Text("Test my voice"), id: WindowID.test) {
+            VoiceTestWindow().environmentObject(controller)
+        }
+        .windowResizability(.contentSize)
+
         Settings {
             SettingsView()
+                .environmentObject(shortcuts)
                 .environmentObject(controller)
                 .environmentObject(updates)
         }
@@ -59,6 +67,7 @@ let isHeadless = isRunningUnitTests || screenshotDirectory != nil
 
 enum WindowID {
     static let onboarding = "onboarding"
+    static let test = "voice-test"
     static let guide = "guide"
 }
 
@@ -81,6 +90,9 @@ final class UpdateController: ObservableObject {
 struct MenuBarLabel: View {
     @EnvironmentObject private var controller: EngineController
     @Environment(\.openWindow) private var openWindow
+    @EnvironmentObject private var shortcuts: GlobalShortcuts
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var speaking = false
 
     private var badgeColor: NSColor? {
         if case .problem = controller.status { return .systemRed }
@@ -88,28 +100,55 @@ struct MenuBarLabel: View {
     }
 
     var body: some View {
-        Image(nsImage: MenuBarIcon.image(look: controller.status.menuBarLook, badge: badgeColor))
+        let look = controller.muted ? MenuBarIcon.Look.off : controller.status.menuBarLook
+        Image(nsImage: MenuBarIcon.image(look: look, badge: controller.muted ? .systemRed : badgeColor,
+                                         speaking: speaking))
+            .task(id: controller.status == .running && !reduceMotion) {
+                speaking = false
+                guard controller.status == .running, !reduceMotion else { return }
+                while !Task.isCancelled {
+                    let active = controller.cleanMeterLevel() > (speaking ? 0.008 : 0.02)
+                    if active != speaking { speaking = active }
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+            }
             .task {
-                if !controller.onboardingCompleted && !isHeadless {
+                guard !isHeadless else { return }
+                shortcuts.install { [weak controller = controller, weak shortcuts = shortcuts, openWindow] key in
+                    guard let controller, let shortcuts else { return }
+                    switch key {
+                    case .cleanup:
+                        controller.toggleCleanup()
+                        let enabled = controller.effectiveMode != .off
+                        shortcuts.show(enabled ? "Clean microphone on" : "Clean microphone off", icon: "waveform")
+                    case .mute:
+                        controller.muted.toggle()
+                        shortcuts.show(controller.muted ? "Muted" : "Unmuted", icon: controller.muted ? "mic.slash.fill" : "mic.fill")
+                    case .test:
+                        openWindow(id: WindowID.test)
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                }
+                if !controller.onboardingCompleted {
                     openWindow(id: WindowID.onboarding)
                     NSApp.activate(ignoringOtherApps: true)
                 }
             }
-            .accessibilityLabel(Text("Hush"))
+            .accessibilityLabel(controller.muted ? Text("Muted") : Text("Hush"))
     }
 }
 
 /// taken from the app logo: a mic between two waves. w/ a colored badge the image can't be
 /// a template image or macOS would wipe the color
 enum MenuBarIcon {
-    enum Look { case active, standby, off }
+    enum Look { case active, standby, direct, off }
 
-    static func image(look: Look, badge: NSColor?) -> NSImage {
+    static func image(look: Look, badge: NSColor?, speaking: Bool = false) -> NSImage {
         let size = NSSize(width: 22, height: 16)
         let image = NSImage(size: size, flipped: false) { _ in
             // drawn at display time so `textColor` follows the menu bar appearance when there's a badge
             let ink = badge == nil ? NSColor.black : NSColor.textColor
-            draw(look: look, ink: ink, in: size)
+            draw(look: look, ink: ink, in: size, speaking: speaking)
             if let badge {
                 badge.setFill()
                 NSBezierPath(ovalIn: NSRect(x: size.width - 6, y: size.height - 6, width: 6, height: 6)).fill()
@@ -121,7 +160,7 @@ enum MenuBarIcon {
         return image
     }
 
-    private static func draw(look: Look, ink: NSColor, in size: NSSize) {
+    private static func draw(look: Look, ink: NSColor, in size: NSSize, speaking: Bool) {
         let cx = size.width / 2
         // mic: capsule, yoke and stand
         ink.setFill()
@@ -139,12 +178,13 @@ enum MenuBarIcon {
         stand.lineCapStyle = .round
         stand.stroke()
         // "(" and ")" waves, faded when idle, gone when hush is off
+        if look == .direct { return }
         if look != .off {
             ink.withAlphaComponent(look == .active ? 1 : 0.35).setStroke()
             for (start, end) in [(140.0, 220.0), (-40.0, 40.0)] {
                 let wave = NSBezierPath()
                 wave.appendArc(withCenter: NSPoint(x: cx, y: 8.6), radius: 8.6, startAngle: start, endAngle: end)
-                wave.lineWidth = 1.4
+                wave.lineWidth = speaking && look == .active ? 2.5 : 1.4
                 wave.lineCapStyle = .round
                 wave.stroke()
             }
@@ -164,7 +204,17 @@ extension EngineController.Status {
         switch self {
         case .running: .active
         case .starting, .waiting, .problem: .standby
-        case .off: .off
+        case .off: .direct
         }
+    }
+}
+
+private struct VoiceTestWindow: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        TestStep(standalone: true) { dismiss() }
+            .padding(32)
+            .frame(width: 560, height: 460)
     }
 }

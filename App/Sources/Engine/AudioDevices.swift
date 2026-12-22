@@ -12,6 +12,29 @@ struct AudioInputDevice: Identifiable, Hashable {
     let isVirtual: Bool
 }
 
+struct MicrophoneList: Equatable {
+    let inputs: [AudioInputDevice]
+    let defaultID: AudioDeviceID?
+
+    static func current() -> Self {
+        Self(inputs: AudioDevices.inputDevices(), defaultID: AudioDevices.defaultDevice(input: true))
+    }
+
+    func resolve(_ preferredUID: String?) -> AudioInputDevice? {
+        if let preferredUID, !preferredUID.isEmpty, let preferred = inputs.first(where: { $0.uid == preferredUID }) {
+            return preferred
+        }
+        // hush itself may be the system default
+        return inputs.first { $0.id == defaultID } ?? inputs.first(where: \.isBuiltIn)
+            ?? inputs.first { !$0.isVirtual } ?? inputs.first
+    }
+}
+
+struct AudioClient: Hashable {
+    let name: String
+    let bundle: URL?
+}
+
 enum AudioDevices {
     static let hushDeviceUID = "HushMicrophone_UID"
     static let system = AudioObjectID(kAudioObjectSystemObject)
@@ -34,9 +57,9 @@ enum AudioDevices {
     }
 
     /// apps reading from a device, sorted. helper processes count as their app (Discord Helper -> Discord)
-    static func appsReading(deviceUID: String) -> [String] {
+    static func appsReading(deviceUID: String) -> [AudioClient] {
         guard let device = device(uid: deviceUID) else { return [] }
-        var names = Set<String>()
+        var names = Set<AudioClient>()
         for process in objectIDs(system, kAudioHardwarePropertyProcessObjectList)
         where objectIDs(process, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput).contains(device) {
             var a = address(kAudioProcessPropertyPID)
@@ -46,20 +69,21 @@ enum AudioDevices {
                   let name = appName(pid: pid) else { continue }
             names.insert(name)
         }
-        return names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        return names.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    private static func appName(pid: pid_t) -> String? {
+    private static func appName(pid: pid_t) -> AudioClient? {
         var buffer = [CChar](repeating: 0, count: 4096)   // PROC_PIDPATHINFO_MAXSIZE
         guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
         let path = String(cString: buffer)
         let parts = path.split(separator: "/")
         // outermost .app, helpers live inside their app's bundle
-        guard let i = parts.firstIndex(where: { $0.hasSuffix(".app") }) else { return (path as NSString).lastPathComponent }
+        guard let i = parts.firstIndex(where: { $0.hasSuffix(".app") }) else { return AudioClient(name: (path as NSString).lastPathComponent, bundle: nil) }
         let url = URL(fileURLWithPath: "/" + parts[...i].joined(separator: "/"))
         let info = Bundle(url: url)?.localizedInfoDictionary ?? Bundle(url: url)?.infoDictionary
-        return info?["CFBundleDisplayName"] as? String ?? info?["CFBundleName"] as? String
+        let name = info?["CFBundleDisplayName"] as? String ?? info?["CFBundleName"] as? String
             ?? url.deletingPathExtension().lastPathComponent
+        return AudioClient(name: name, bundle: url)
     }
 
     static func string(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
@@ -123,12 +147,8 @@ enum AudioDevices {
 
     static var isHushDevicePresent: Bool { device(uid: hushDeviceUID) != nil }
 
-    /// if default input is the hush mic it's missing from `inputDevices()` so fall back to built-in mic
     static func resolveSource(preferredUID: String?) -> AudioInputDevice? {
-        let inputs = inputDevices()
-        if let preferredUID, !preferredUID.isEmpty, let d = inputs.first(where: { $0.uid == preferredUID }) { return d }
-        if let def = defaultDevice(input: true), let d = inputs.first(where: { $0.id == def }) { return d }
-        return inputs.first(where: \.isBuiltIn) ?? inputs.first(where: { !$0.isVirtual }) ?? inputs.first
+        MicrophoneList.current().resolve(preferredUID)
     }
 
     /// buffer size only applies to this process, other apps unaffected
@@ -155,5 +175,30 @@ final class AudioPropertyListener {
 
     deinit {
         AudioObjectRemovePropertyListenerBlock(object, &address, DispatchQueue.main, block)
+    }
+}
+
+struct OutputRoute: Equatable {
+    let id: AudioDeviceID
+    let key: String
+    let name: String
+
+    static func current() -> Self? {
+        guard let id = AudioDevices.defaultDevice(input: false),
+              let uid = AudioDevices.string(id, kAudioDevicePropertyDeviceUID) else { return nil }
+        // some macs share one device id for the jack and speakers
+        let port = AudioDevices.uint32(id, kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput)
+        return Self(id: id, key: "\(uid):\(port ?? 0)", name: AudioDevices.string(id, kAudioObjectPropertyName) ?? uid)
+    }
+}
+
+struct HeadphoneOptions: OptionSet {
+    let rawValue: Int
+    static let builtIn = Self(rawValue: 1)
+    static let bypass = Self(rawValue: 2)
+
+    func source(in list: MicrophoneList, preferred: String) -> AudioInputDevice? {
+        if contains(.builtIn), let mac = list.inputs.first(where: \.isBuiltIn) { return mac }
+        return list.resolve(preferred)
     }
 }

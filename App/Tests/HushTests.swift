@@ -1,3 +1,5 @@
+import Carbon
+import AVFoundation
 import XCTest
 @testable import Hush
 
@@ -268,6 +270,13 @@ final class LevelMeterTests: XCTestCase {
         XCTAssertEqual(after.peakFraction, (-6 + 60) / 60, accuracy: 0.01, "crête maintenue")
     }
 
+    func testClockCorrectionCannotRaiseLevel() {
+        let smoother = LevelMeter.Smoother()
+        let now = Date()
+        _ = smoother.update(db: -12, at: now)
+        XCTAssertEqual(smoother.update(db: -60, at: now.addingTimeInterval(-2)).db, -12)
+    }
+
     func testClampsRange() {
         let s = LevelMeter.Smoother()
         XCTAssertEqual(s.update(db: 12, at: Date().addingTimeInterval(0.01)).fraction, 1)
@@ -275,6 +284,31 @@ final class LevelMeterTests: XCTestCase {
 }
 
 final class DeviceTests: XCTestCase {
+    private let usb = AudioInputDevice(id: 1, uid: "usb", name: "USB", isBuiltIn: false, isVirtual: false)
+    private let mac = AudioInputDevice(id: 2, uid: "mac", name: "Mac", isBuiltIn: true, isVirtual: false)
+    private let virtual = AudioInputDevice(id: 3, uid: "virtual", name: "Virtual", isBuiltIn: false, isVirtual: true)
+
+    func testReconnectedMicrophoneTakesPriorityOverDefault() {
+        let disconnected = MicrophoneList(inputs: [mac], defaultID: mac.id)
+        XCTAssertEqual(disconnected.resolve(usb.uid), mac)
+        let connected = MicrophoneList(inputs: [mac, usb], defaultID: mac.id)
+        XCTAssertEqual(connected.resolve(usb.uid), usb)
+        XCTAssertEqual(connected.resolve(""), mac)
+    }
+
+    func testMissingPreferenceFollowsDefaultBeforeBuiltIn() {
+        let list = MicrophoneList(inputs: [mac, usb], defaultID: usb.id)
+        XCTAssertEqual(list.resolve("missing"), usb)
+        XCTAssertEqual(list.resolve(nil), usb)
+    }
+
+    func testExcludedDefaultPrefersBuiltInThenPhysicalInput() {
+        XCTAssertEqual(MicrophoneList(inputs: [virtual, usb, mac], defaultID: 99).resolve(""), mac)
+        XCTAssertEqual(MicrophoneList(inputs: [virtual, usb], defaultID: nil).resolve(""), usb)
+        XCTAssertEqual(MicrophoneList(inputs: [virtual], defaultID: nil).resolve(""), virtual)
+        XCTAssertNil(MicrophoneList(inputs: [], defaultID: nil).resolve(usb.uid))
+    }
+
     func testHushMicrophoneIsNeverOfferedAsSource() {
         XCTAssertFalse(AudioDevices.inputDevices().contains { $0.uid == AudioDevices.hushDeviceUID })
     }
@@ -287,5 +321,118 @@ final class DeviceTests: XCTestCase {
             XCTAssertFalse(e.advice.isEmpty)
             XCTAssertFalse(e.advice.contains("OSStatus"))
         }
+    }
+}
+
+final class AudioPolicyTests: XCTestCase {
+    func testMuteAndTestOverrideAllModes() {
+        for mode in HushMode.allCases {
+            for client in [true, false] {
+                XCTAssertEqual(mode.stream(muted: true, busy: false, client: client), .silent)
+                XCTAssertEqual(mode.stream(muted: false, busy: true, client: client), .silent)
+            }
+        }
+    }
+
+    func testNormalRouting() {
+        XCTAssertEqual(HushMode.off.stream(muted: false, busy: false, client: true), .direct)
+        XCTAssertEqual(HushMode.off.stream(muted: false, busy: false, client: false), .silent)
+        XCTAssertEqual(HushMode.automatic.stream(muted: false, busy: false, client: true), .cleaned)
+        XCTAssertEqual(HushMode.automatic.stream(muted: false, busy: false, client: false), .silent)
+        XCTAssertEqual(HushMode.always.stream(muted: false, busy: false, client: false), .cleaned)
+    }
+
+    func testHeadsetOverrideAndFallback() {
+        let mac = AudioInputDevice(id: 1, uid: "mac", name: "Mac", isBuiltIn: true, isVirtual: false)
+        let pods = AudioInputDevice(id: 2, uid: "pods", name: "Pods", isBuiltIn: false, isVirtual: false)
+        let devices = MicrophoneList(inputs: [mac, pods], defaultID: pods.id)
+        XCTAssertEqual(HeadphoneOptions.builtIn.source(in: devices, preferred: "pods"), mac)
+        XCTAssertEqual(HeadphoneOptions.bypass.source(in: devices, preferred: "pods"), pods)
+        XCTAssertEqual(HeadphoneOptions.builtIn.source(in: .init(inputs: [pods], defaultID: nil), preferred: ""), pods)
+    }
+
+    @MainActor
+    func testMuteSurvivesRelaunchAndRestoresAlwaysOn() throws {
+        let name = UUID().uuidString
+        let d = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { d.removePersistentDomain(forName: name) }
+        d.set("always", forKey: "mode")
+        let first = EngineController(defaults: d)
+        first.muted = true
+        first.toggleCleanup()
+        XCTAssertEqual(first.mode, .off)
+        let second = EngineController(defaults: d)
+        XCTAssertTrue(second.muted)
+        XCTAssertFalse(second.beginTest(BeforeAfterTest()))
+        second.toggleCleanup()
+        XCTAssertEqual(second.mode, .always)
+        XCTAssertTrue(second.muted)
+        second.muted = false
+        XCTAssertEqual(second.mode, .always)
+    }
+
+    @MainActor
+    func testExclusiveTestAndCancellation() {
+        let controller = EngineController(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let test = BeforeAfterTest()
+        XCTAssertTrue(controller.beginTest(test))
+        XCTAssertFalse(controller.beginTest(BeforeAfterTest()))
+        controller.endTest(test)
+        XCTAssertFalse(controller.testing)
+        controller.applyPreview(status: .running, clients: ["Call"], source: "Mic", levels: (0, 0))
+        XCTAssertFalse(controller.beginTest(test))
+    }
+
+    func testInMemoryClip() throws {
+        for amplitude: Float in [0, 0.3] {
+            let samples = (0..<240000).map { sin(Float($0) * 0.05) * amplitude }
+            let clip = VoiceClip(samples: samples)
+            XCTAssertEqual(clip.peaks.count, 40)
+            XCTAssertEqual(clip.peaks.max()!, amplitude == 0 ? 0 : 0.89, accuracy: 0.001)
+            let player = try AVAudioPlayer(data: clip.audio)
+            XCTAssertEqual(player.duration, 5, accuracy: 0.001)
+            XCTAssertEqual(player.numberOfChannels, 1)
+        }
+    }
+
+    @MainActor
+    func testHotKeyDispatch() throws {
+        let shortcuts = GlobalShortcuts()
+        var received: [HushShortcut] = []
+        shortcuts.install { received.append($0) }
+        for key in HushShortcut.allCases {
+            var event: EventRef?
+            XCTAssertEqual(CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed),
+                                       0, 0, &event), noErr)
+            let message = try XCTUnwrap(event)
+            defer { ReleaseEvent(message) }
+            var id = EventHotKeyID(signature: 0x48757368, id: key.rawValue)
+            XCTAssertEqual(SetEventParameter(message, EventParamName(kEventParamDirectObject),
+                                             EventParamType(typeEventHotKeyID), MemoryLayout<EventHotKeyID>.size, &id), noErr)
+            XCTAssertEqual(SendEventToEventTarget(message, GetApplicationEventTarget()), noErr)
+        }
+        XCTAssertEqual(received, HushShortcut.allCases)
+    }
+
+    @MainActor
+    func testOutputBypassKeepsPreferredModeAndMute() {
+        let name = UUID().uuidString
+        let d = UserDefaults(suiteName: name)!
+        defer { d.removePersistentDomain(forName: name) }
+        let controller = EngineController(defaults: d)
+        controller.applyPreview(status: .waiting, clients: [], source: "Mic", levels: (0, 0))
+        controller.mode = .always
+        controller.muted = true
+        controller.setOption(.bypass, enabled: true)
+        XCTAssertEqual(controller.effectiveMode, .off)
+        XCTAssertEqual(controller.mode, .always)
+        controller.setOption(.bypass, enabled: false)
+        XCTAssertEqual(controller.effectiveMode, .always)
+        XCTAssertTrue(controller.muted)
+    }
+
+    @MainActor
+    func testShortcutMapping() {
+        XCTAssertEqual(Set(HushShortcut.allCases.compactMap { $0.keyCode }).count, 3)
     }
 }

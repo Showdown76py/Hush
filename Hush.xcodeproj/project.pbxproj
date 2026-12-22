@@ -19,6 +19,7 @@
 		59C7269D7546482F0D5D52B7 /* HushError.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9FF6FB7813BEF88BF9D3706 /* HushError.swift */; };
 		5DE0304E928C10D57562A49C /* MenuContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B7D62C487ECC4D6EB8EE3BA /* MenuContentView.swift */; };
 		612624134E883DD3F56298DA /* HushDriver.bundle in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 7F654EC87DB3D46438DB275B /* HushDriver.bundle */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		654455C89636B9D446C530E4 /* GlobalShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEC5283A50EECB515D88A1A6 /* GlobalShortcuts.swift */; };
 		6A8A90B3D580C258E21DD47F /* AudioDevices.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5857C55ECEA19366E371E2A7 /* AudioDevices.swift */; };
 		6AB5802BE57F019FE2C4148B /* HushTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 654F958ABA81F8BFE55E9395 /* HushTests.swift */; };
 		6E551E838DC0DDFD9C98E5BD /* Screenshots.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54D7749AE0829E17D4A6D682 /* Screenshots.swift */; };
@@ -111,6 +112,7 @@
 		DDE0642A549CAFB34F4B2D70 /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		E622253C65EB346B5BF78618 /* EngineController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EngineController.swift; sourceTree = "<group>"; };
 		EC30536C3454924A1E40A763 /* SharedMemory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedMemory.swift; sourceTree = "<group>"; };
+		EEC5283A50EECB515D88A1A6 /* GlobalShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalShortcuts.swift; sourceTree = "<group>"; };
 		F5665B5D5C90635F49202F95 /* DriverInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriverInstaller.swift; sourceTree = "<group>"; };
 		F9FF6FB7813BEF88BF9D3706 /* HushError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HushError.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -177,6 +179,7 @@
 		3AB0D082DD9BDBE114943403 /* Sources */ = {
 			isa = PBXGroup;
 			children = (
+				EEC5283A50EECB515D88A1A6 /* GlobalShortcuts.swift */,
 				50E294F847708222F5ACE13A /* HushApp.swift */,
 				2AC695B4FC4544096795FFD1 /* Engine */,
 				31EC7202F6B77DDD66780FC0 /* UI */,
@@ -386,6 +389,7 @@
 				D13857F1BF351D8248240F5E /* DriverInstaller.swift in Sources */,
 				40105AE33C412B5B76FE8F3F /* EngineController.swift in Sources */,
 				47D3A9BC9F217A7EA331210C /* GlassCompat.swift in Sources */,
+				654455C89636B9D446C530E4 /* GlobalShortcuts.swift in Sources */,
 				4A6C943E71220CAF9EAE19ED /* HushApp.swift in Sources */,
 				59C7269D7546482F0D5D52B7 /* HushError.swift in Sources */,
 				89CDE18C7CCEDEF865FF939A /* LevelMeter.swift in Sources */,
@@ -516,7 +520,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				HUSH_DRIVER_VERSION = 14;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.3.0;
+				MARKETING_VERSION = 0.4.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = NO;
@@ -588,7 +592,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				HUSH_DRIVER_VERSION = 14;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.3.0;
+				MARKETING_VERSION = 0.4.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;

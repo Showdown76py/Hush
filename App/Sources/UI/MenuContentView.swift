@@ -5,8 +5,7 @@ struct MenuContentView: View {
     @EnvironmentObject private var updates: UpdateController
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
-    @State private var devices: [AudioInputDevice] = []
-    @State private var resolvedSourceName: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HushGlassContainer(spacing: 4) {
@@ -15,43 +14,60 @@ struct MenuContentView: View {
                 if controller.driverState == .updateAvailable {
                     DriverUpdateBanner()
                 }
-                PowerToggle(isOn: Binding(
-                    get: { controller.mode != .off },
-                    set: { controller.mode = $0 ? .automatic : .off }))
-                if controller.mode != .off {
-                    Picker("", selection: $controller.mode) {
+                if !controller.muted {
+                    PowerToggle(isOn: Binding(
+                        get: { controller.effectiveMode != .off },
+                        set: { _ in controller.toggleCleanup() }))
+                    .disabled(controller.testing)
+                }
+                if controller.effectiveMode != .off && !controller.muted {
+                    Picker("Clean microphone", selection: $controller.mode) {
                         Text("Automatic").tag(HushMode.automatic)
                         Text("Always on").tag(HushMode.always)
                     }
                     .pickerStyle(.segmented)
+                    .frame(maxWidth: .infinity)
                     .labelsHidden()
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
                 if case .problem(let error) = controller.status {
                     ProblemBanner(error: error)
                 }
-                meters
-                    .padding(14)
-                    .hushGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                VStack(spacing: 12) {
+                    if !controller.muted && !controller.testing { meters }
+                    HStack {
+                        Button { controller.muted.toggle() } label: {
+                            Label(controller.muted ? "Unmute" : "Mute", systemImage: controller.muted ? "mic.fill" : "mic.slash.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .tint(controller.muted ? .red : nil)
+                        .buttonStyle(.bordered)
+                        Button {
+                            openWindow(id: WindowID.test)
+                            NSApp.activate(ignoringOtherApps: true)
+                        } label: {
+                            Label("Test my voice", systemImage: "waveform")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .disabled(controller.muted)
+                        .buttonStyle(.bordered)
+                    }
+                    .controlSize(.large)
+                }
+                .padding(14)
+                .hushGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 footer
             }
         }
         .padding(16)
         .frame(width: 320)
-        .animation(.spring(duration: 0.35), value: controller.mode)
-        .animation(.spring(duration: 0.35), value: controller.status)
+        .animation(reduceMotion ? nil : .spring(duration: 0.35), value: controller.mode)
+        .animation(reduceMotion ? nil : .spring(duration: 0.35), value: controller.status)
         .onAppear {
+            controller.refreshMicrophones()
             controller.popoverVisible = true
-            refreshDevices()
         }
         .onDisappear { controller.popoverVisible = false }
-        .onChange(of: controller.sourceUID) { refreshDevices() }
-    }
-
-    private func refreshDevices() {
-        guard !isHeadless else { return }
-        devices = AudioDevices.inputDevices()
-        resolvedSourceName = AudioDevices.resolveSource(preferredUID: controller.sourceUID)?.name
     }
 
     private var header: some View {
@@ -68,7 +84,22 @@ struct MenuContentView: View {
                     .contentTransition(.opacity)
             }
             Spacer(minLength: 0)
-            StatusBadge(status: controller.status)
+            HStack(spacing: -4) {
+                ForEach(controller.clientApps.filter { $0.bundle != nil }.prefix(2), id: \.self) { app in
+                    if let bundle = app.bundle {
+                        Image(nsImage: NSWorkspace.shared.icon(forFile: bundle.path))
+                            .resizable().frame(width: 21, height: 21).help(app.name)
+                    }
+                }
+            }
+            if controller.muted {
+                Label("Muted", systemImage: "mic.slash.fill")
+                    .font(.caption.bold()).foregroundStyle(.red)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(.red.opacity(0.13), in: Capsule())
+            } else {
+                StatusBadge(status: controller.status)
+            }
         }
     }
 
@@ -79,40 +110,68 @@ struct MenuContentView: View {
             if controller.status == .running || controller.passthroughActive {
                 LevelMeter(title: "Sent to apps", systemImage: "checkmark.seal.fill", tint: .green,
                            level: { controller.cleanMeterLevel() })
+                if !reduceMotion { VoiceHistory(level: { controller.cleanMeterLevel() }) }
             } else {
-                // an empty bar here looked broken
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.seal.fill").foregroundStyle(.green).frame(width: 16)
-                        Text("Sent to apps").font(.callout)
-                    }
-                    Text(controller.status == .starting ? "Starting…" : controller.mode == .off
-                         ? "No app is using Hush Microphone" : "Waiting for an app to use Hush Microphone")
+                Label {
+                    Text(outputHint)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: controller.status == .waiting ? "clock" : "mic.slash")
+                        .frame(width: 16)
                 }
+                .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .combine)
             }
+            Divider()
             microphonePicker
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: microphoneName)
+            if controller.effectiveMode != .off {
+                VoiceLevelPicker(compact: true).controlSize(.small)
+            }
+            if controller.preferredUnavailable, controller.selectedSource != nil {
+                Label("Using a fallback until your microphone reconnects", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
+    }
+
+    private var outputHint: LocalizedStringKey {
+        switch controller.status {
+        case .starting: "Starting…"
+        case .problem: "No audio sent to apps"
+        case .off: "No app is using Hush Microphone"
+        default: "Waiting for an app to use Hush Microphone"
+        }
+    }
+
+    private var microphoneName: String {
+        isHeadless ? controller.sourceName : controller.selectedSource?.name ?? HushError.noInputDevice.title
     }
 
     private var microphonePicker: some View {
         Menu {
-            Picker("Microphone", selection: $controller.sourceUID) {
-                Text("Automatic (system default)").tag("")
-                ForEach(devices) { d in Text(d.name).tag(d.uid) }
+            if controller.headphones.contains(.builtIn) {
+                Button("Use preferred microphone") { controller.setOption(.builtIn, enabled: false) }
+                Divider()
             }
-            .pickerStyle(.inline)
-            .labelsHidden()
+            MicrophonePicker()
+                .disabled(controller.headphones.contains(.builtIn))
+                .pickerStyle(.inline)
+                .labelsHidden()
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: "mic").foregroundStyle(.secondary)
-                Text(isHeadless ? controller.sourceName : resolvedSourceName ?? controller.sourceName)
+                Image(systemName: "mic").foregroundStyle(.secondary).accessibilityHidden(true)
+                Text(microphoneName)
+                    .contentTransition(.opacity)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
             .font(.callout)
             .padding(.horizontal, 10)
@@ -124,7 +183,9 @@ struct MenuContentView: View {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
+        .help(microphoneName)
         .accessibilityLabel(Text("Microphone"))
+        .accessibilityValue(Text(microphoneName))
     }
 
     private var footer: some View {
@@ -162,13 +223,29 @@ struct MenuContentView: View {
     }
 }
 
+struct MicrophonePicker: View {
+    @EnvironmentObject private var controller: EngineController
+
+    var body: some View {
+        Picker("Microphone", selection: $controller.sourceUID) {
+            Text("Automatic (system default)").tag("")
+            if controller.preferredUnavailable {
+                Text("Preferred microphone disconnected").tag(controller.sourceUID).disabled(true)
+            }
+            ForEach(controller.microphones.inputs) { device in
+                Text(device.name).tag(device.uid)
+            }
+        }
+    }
+}
+
 struct PowerToggle: View {
     @Binding var isOn: Bool
 
     var body: some View {
         Button { isOn.toggle() } label: {
             HStack(spacing: 14) {
-                Image(systemName: isOn ? "waveform.badge.mic" : "mic.slash")
+                Image(systemName: isOn ? "waveform.badge.mic" : "mic")
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(isOn ? .white : .secondary)
                     .contentTransition(.symbolEffect(.replace))
@@ -181,7 +258,7 @@ struct PowerToggle: View {
                         .font(.title3.weight(.semibold))
                     Text(isOn ? "Echo and background sound removed" : "Apps get your normal microphone")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary.opacity(0.75))
                 }
                 Spacer(minLength: 0)
             }
@@ -197,13 +274,14 @@ struct PowerToggle: View {
 
 /// state in words + icon, not only a colored dot
 struct StatusBadge: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let status: EngineController.Status
 
     var body: some View {
         HStack(spacing: 4) {
             Image(systemName: symbol)
                 .font(.caption2.weight(.bold))
-                .symbolEffect(.variableColor.iterative, isActive: status == .running)
+                .symbolEffect(.variableColor.iterative, isActive: !reduceMotion && status == .running)
             Text(title).font(.caption.weight(.semibold))
         }
         .foregroundStyle(ink)

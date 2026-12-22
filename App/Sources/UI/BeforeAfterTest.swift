@@ -1,109 +1,144 @@
 import AVFoundation
 import SwiftUI
 
-/// vp changes what other clients of the same mic get so we can't
-/// record raw and clean at once. record 5 s w/ hush then 5 s without
+struct VoiceClip {
+    let audio: Data
+    let peaks: [Float]
+
+    init(samples: [Float]) {
+        let peak = samples.reduce(Float.zero) { max($0, abs($1)) }
+        let gain: Float = peak > 1e-4 ? 0.89 / peak : 1
+        let step = max(1, samples.count / 40)
+        peaks = stride(from: 0, to: samples.count, by: step).map { start in
+            samples[start..<min(start + step, samples.count)].reduce(Float.zero) { max($0, abs($1)) } * gain
+        }
+        // avaudioPlayer accepts a wav in memory
+        let rate = UInt32(VoiceEngine.sampleRate)
+        let bytes = UInt32(samples.count * 2)
+        var data = Data("RIFF".utf8)
+        func append<T: FixedWidthInteger>(_ n: T) {
+            withUnsafeBytes(of: n.littleEndian) { data.append(contentsOf: $0) }
+        }
+        append(bytes + 36)
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        append(UInt32(16))
+        append(UInt16(1))
+        append(UInt16(1))
+        append(rate)
+        append(rate * 2)
+        append(UInt16(2))
+        append(UInt16(16))
+        data.append(contentsOf: "data".utf8)
+        append(bytes)
+        let pcm = samples.map { Int16(max(-1, min(1, $0 * gain)) * 32767).littleEndian }
+        pcm.withUnsafeBytes { data.append(contentsOf: $0) }
+        audio = data
+    }
+}
+
 @MainActor
 final class BeforeAfterTest: ObservableObject {
     enum Phase: Equatable {
-        case idle
-        case warmingUp(remaining: Int)   // let processing converge on the music
-        case recordingWith
-        case recordingWithout
-        case done
-        case failed
+        case idle, warmingUp(remaining: Int), recordingWith, recordingWithout, done, failed
     }
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var progress: Double = 0
     @Published private(set) var playing: Version?
-
     enum Version { case with, without }
 
-    private var withURL: URL?
-    private var withoutURL: URL?
+    private(set) var clips: [Version: VoiceClip] = [:]
     private var player: AVAudioPlayer?
-    private let seconds: Double = 5
+    private var task: Task<Void, Never>?
+    private var playback: Task<Void, Never>?
+    private weak var controller: EngineController?
+    private var engine: VoiceEngine?
 
-    func run(controller: EngineController) async {
-        let engine = controller.engine
-        player?.stop()
-        controller.suspendedForTest = false
-        controller.forceRunning = true
-        defer {
-            controller.forceRunning = false
-            controller.suspendedForTest = false
-            controller.updateRawMonitor()
+    func start(controller: EngineController) {
+        guard !isHeadless, task == nil, let source = controller.selectedSource, controller.beginTest(self) else { return }
+        self.controller = controller
+        stopPlayback()
+        clips.removeAll()
+        let engine = VoiceEngine()
+        self.engine = engine
+        phase = .warmingUp(remaining: 3)
+        task = Task {
+            do {
+                try Task.checkCancellation()
+                engine.setVoiceLevel(automatic: controller.voiceLevel == "auto", fixedDB: Float(controller.voiceLevel) ?? 0)
+                // keep test audio off the virtual microphone
+                try engine.start(.init(inputDevice: source.id, keepAppleDucking: controller.keepAppleDucking), shm: nil)
+                for remaining in (1...3).reversed() {
+                    phase = .warmingUp(remaining: remaining)
+                    try await Task.sleep(for: .seconds(1))
+                }
+                let clean = try await record(engine, version: .with)
+                engine.stop()
+                // voice processing attenuates concurrent raw inputs
+                try engine.startRawMonitor(device: source.id)
+                try await Task.sleep(for: .milliseconds(300))
+                let raw = try await record(engine, version: .without)
+                engine.stopRawMonitor()
+                clips = [.with: VoiceClip(samples: clean), .without: VoiceClip(samples: raw)]
+                phase = .done
+            } catch {
+                if Task.isCancelled { return }
+                phase = .failed
+            }
+            finish()
         }
-        for remaining in stride(from: 3, through: 1, by: -1) {
-            phase = .warmingUp(remaining: remaining)
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-        }
-        guard engine.isRunning else { phase = .failed; return }
-
-        phase = .recordingWith
-        guard let with = await record(engine: engine, source: 0) else { phase = .failed; return }
-
-        phase = .recordingWithout
-        controller.suspendedForTest = true
-        guard let source = AudioDevices.resolveSource(preferredUID: controller.sourceUID),
-              (try? engine.startRawMonitor(device: source.id)) != nil else { phase = .failed; return }
-        try? await Task.sleep(nanoseconds: 300_000_000)   // let the mic settle
-        guard let without = await record(engine: engine, source: 1) else { phase = .failed; return }
-        engine.stopRawMonitor()
-
-        withURL = Self.writeNormalized(with, name: "hush-with.wav")
-        withoutURL = Self.writeNormalized(without, name: "hush-without.wav")
-        phase = (withURL != nil && withoutURL != nil) ? .done : .failed
     }
 
-    private func record(engine: VoiceEngine, source: Int32) async -> [Float]? {
-        let frames = UInt32(seconds * VoiceEngine.sampleRate)
-        hush_rt_record_start(engine.rt, source, frames)
-        let deadline = Date().addingTimeInterval(seconds + 3)
+    func cancel() {
+        task?.cancel()
+        stopPlayback()
+        clips.removeAll()
+        phase = .idle
+        finish()
+    }
+
+    private func finish() {
+        engine?.stop()
+        engine?.stopRawMonitor()
+        engine = nil
+        task = nil
+        controller?.endTest(self)
+        controller = nil
+    }
+
+    private func record(_ engine: VoiceEngine, version: Version) async throws -> [Float] {
+        progress = 0
+        phase = version == .with ? .recordingWith : .recordingWithout
+        let frames = UInt32(5 * VoiceEngine.sampleRate)
+        hush_rt_record_start(engine.rt, version == .with ? 0 : 1, frames)
+        let deadline = ContinuousClock.now + .seconds(8)
         while hush_rt_record_done(engine.rt) == 0 {
             progress = Double(hush_rt_record_progress(engine.rt)) / Double(frames)
-            if Date() > deadline { return nil }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            if ContinuousClock.now > deadline { throw HushError.voiceProcessingFailed }
+            try await Task.sleep(for: .milliseconds(50))
         }
+        try Task.checkCancellation()
         progress = 1
-        let buf = hush_rt_record_buffer(engine.rt)
-        return Array(UnsafeBufferPointer(start: buf, count: Int(frames)))
-    }
-
-    /// peak normalized to -1 dBFS to compare both at equal volume
-    private static func writeNormalized(_ samples: [Float], name: String) -> URL? {
-        let peak = samples.map(abs).max() ?? 0
-        let gain: Float = peak > 1e-4 ? 0.89 / peak : 1
-        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: VoiceEngine.sampleRate, channels: 1, interleaved: false)!
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)) else { return nil }
-        buffer.frameLength = AVAudioFrameCount(samples.count)
-        for (i, v) in samples.enumerated() { buffer.floatChannelData![0][i] = v * gain }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
-        do {
-            let file = try AVAudioFile(forWriting: url, settings: fmt.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-            try file.write(from: buffer)
-            return url
-        } catch {
-            return nil
-        }
+        return Array(UnsafeBufferPointer(start: hush_rt_record_buffer(engine.rt), count: Int(frames)))
     }
 
     func play(_ version: Version) {
-        player?.stop()
-        guard let url = version == .with ? withURL : withoutURL, let p = try? AVAudioPlayer(contentsOf: url) else { return }
+        let stopping = playing == version
+        stopPlayback()
+        guard !stopping, let clip = clips[version], let p = try? AVAudioPlayer(data: clip.audio), p.play() else { return }
         player = p
         playing = version
-        p.play()
-        let duration = p.duration
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(duration * 1e9))
-            if self.player === p { self.playing = nil }
+        playback = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(p.duration))
+            if !Task.isCancelled { self?.stopPlayback() }
         }
     }
 
     func stopPlayback() {
+        playback?.cancel()
+        playback = nil
         player?.stop()
+        player = nil
         playing = nil
     }
 }

@@ -9,6 +9,17 @@ enum HushMode: String, CaseIterable, Identifiable {
     case always
     case off
     var id: String { rawValue }
+
+    enum Stream { case silent, direct, cleaned }
+
+    func stream(muted: Bool, busy: Bool, client: Bool) -> Stream {
+        guard !muted, !busy else { return .silent }
+        switch self {
+        case .always: return .cleaned
+        case .automatic: return client ? .cleaned : .silent
+        case .off: return client ? .direct : .silent
+        }
+    }
 }
 
 /// decides when processing runs and restarts it after hw changes (headphones, airpods
@@ -28,34 +39,113 @@ final class EngineController: ObservableObject {
     @Published private(set) var sourceName: String = ""
     @Published private(set) var clientCount = 0
     /// names of the apps reading Hush Microphone
-    @Published private(set) var clientApps: [String] = []
+    @Published private(set) var clientApps: [AudioClient] = []
     private var lastClientAppsRefresh = Date.distantPast
     /// "clean mic" off but an app is listening so raw mic is passed through as is
     @Published private(set) var passthroughActive = false
     private var passthroughError: HushError?
     @Published private(set) var driverState: DriverInstaller.State = DriverInstaller.state
+    @Published var muted: Bool {
+        didSet {
+            defaults.set(muted, forKey: "muted")
+            if muted { activeTest?.cancel() }
+            reconcile()
+            updateRawMonitor()
+        }
+    }
+
+    @Published private(set) var output: OutputRoute?
+    @Published private(set) var headphones: HeadphoneOptions = []
+    private var outputListener: AudioPropertyListener?
+    private var gainKey: String?
+    var effectiveMode: HushMode { headphones.contains(.bypass) ? .off : mode }
+
+    func setOption(_ option: HeadphoneOptions, enabled: Bool) {
+        guard let output else { return }
+        if enabled { headphones.insert(option) } else { headphones.remove(option) }
+        defaults.set(headphones.rawValue, forKey: "headphones." + output.key)
+        applyRoute()
+    }
+
+    private func refreshOutput() {
+        let route = OutputRoute.current()
+        guard route != output else { return }
+        output = route
+        outputListener = nil
+        headphones = []
+        guard let route else { return }
+        headphones = HeadphoneOptions(rawValue: defaults.integer(forKey: "headphones." + route.key))
+        outputListener = AudioPropertyListener(object: route.id, selector: kAudioDevicePropertyDataSource,
+                                               scope: kAudioObjectPropertyScopeOutput) { [weak self] in
+            self?.handleHardwareChange(kAudioHardwarePropertyDefaultOutputDevice)
+        }
+    }
+
+    private func applyRoute() {
+        activeTest?.cancel()
+        if engine.isRunning && wantsRunning {
+            scheduleRestart(reason: "output")
+        } else {
+            reconcile()
+            updateRawMonitor()
+        }
+    }
+
+    func toggleCleanup() {
+        if headphones.contains(.bypass) {
+            setOption(.bypass, enabled: false)
+            if mode != .off { return }
+        }
+        let previous = HushMode(rawValue: defaults.string(forKey: "lastEnabledMode") ?? "")
+        mode = mode == .off ? (previous == .always ? .always : .automatic) : .off
+    }
+
     @Published var mode: HushMode {
         didSet {
-            UserDefaults.standard.set(mode.rawValue, forKey: Keys.mode)
+            if oldValue != .off { defaults.set(oldValue.rawValue, forKey: "lastEnabledMode") }
+            defaults.set(mode.rawValue, forKey: Keys.mode)
             log.notice("mode : \(self.mode.rawValue, privacy: .public)")
             reconcile()
         }
     }
+    @Published private(set) var microphones = MicrophoneList(inputs: [], defaultID: nil)
+    var selectedSource: AudioInputDevice? { headphones.source(in: microphones, preferred: sourceUID) }
+    var preferredUnavailable: Bool { !sourceUID.isEmpty && !microphones.inputs.contains { $0.uid == sourceUID } }
+
+    func refreshMicrophones() {
+        guard !isHeadless else { return }
+        let current = MicrophoneList.current()
+        refreshOutput()
+        if current != microphones { microphones = current }
+    }
+
     @Published var sourceUID: String {
-        didSet { UserDefaults.standard.set(sourceUID, forKey: Keys.source); scheduleRestart(reason: "source") }
+        didSet {
+            guard sourceUID != oldValue else { return }
+            activeTest?.cancel()
+            defaults.set(sourceUID, forKey: Keys.source)
+            if engine.isRunning {
+                scheduleRestart(reason: "source")
+            } else if engine.isPassingThrough {
+                reconcile()
+            } else {
+                updateRawMonitor()
+                nextRetry = .distantPast
+            }
+        }
     }
     @Published var keepAppleDucking: Bool {
-        didSet { UserDefaults.standard.set(keepAppleDucking, forKey: Keys.ducking); scheduleRestart(reason: "ducking") }
+        didSet { defaults.set(keepAppleDucking, forKey: Keys.ducking); scheduleRestart(reason: "ducking") }
     }
     /// voice level: "auto" (voice driven agc) or a fixed gain in dB ("0", "6"…)
     @Published var voiceLevel: String {
         didSet {
-            UserDefaults.standard.set(voiceLevel, forKey: Keys.voiceLevel)
+            defaults.set(voiceLevel, forKey: Keys.voiceLevel)
             applyVoiceLevel()
         }
     }
     @Published var onboardingCompleted: Bool {
-        didSet { UserDefaults.standard.set(onboardingCompleted, forKey: Keys.onboarding) }
+        didSet { defaults.set(onboardingCompleted, forKey: Keys.onboarding) }
     }
 
     /// agc starting gain before a session has stored its own
@@ -74,20 +164,40 @@ final class EngineController: ObservableObject {
     private var timer: Timer?
     private var restartWork: DispatchWorkItem?
     private var lastClientSeen = Date.distantPast
+    private var startCount: UInt64 = 0
     private var lastCallbackCount: UInt64 = 0
     private var lastGainSave = Date()
     private var lastCallbackProgress = Date()
     private var failures = 0
     private var nextRetry = Date.distantPast
     private var sleeping = false
-    /// forced by onboarding (before/after test) even in auto mode
-    @Published var forceRunning = false { didSet { reconcile() } }
-    /// cuts processing during the "without hush" part of the before/after test
-    @Published var suspendedForTest = false { didSet { reconcile() } }
+    weak var activeTest: BeforeAfterTest?
+    @Published private(set) var testing = false
+
+    func beginTest(_ test: BeforeAfterTest) -> Bool {
+        guard !muted, !sleeping, !testing, clientCount == 0, (shm?.stats.clients ?? 0) == 0 else { return false }
+        activeTest = test
+        testing = true
+        reconcile()
+        engine.stopRawMonitor()
+        return true
+    }
+
+    func endTest(_ test: BeforeAfterTest) {
+        guard activeTest === test else { return }
+        activeTest = nil
+        testing = false
+        reconcile()
+        updateRawMonitor()
+    }
+
     private var activeDevice: AudioDeviceID?
 
-    init() {
-        let d = UserDefaults.standard
+    private let defaults: UserDefaults
+
+    init(defaults d: UserDefaults = .standard) {
+        defaults = d
+        muted = screenshotDirectory == nil && d.bool(forKey: "muted")
         mode = HushMode(rawValue: d.string(forKey: Keys.mode) ?? "") ?? .automatic
         sourceUID = d.string(forKey: Keys.source) ?? ""
         keepAppleDucking = d.bool(forKey: Keys.ducking)
@@ -97,22 +207,18 @@ final class EngineController: ObservableObject {
         guard !isHeadless else { return }   // no audio or shm (tests, screenshots)
         shm = try? SharedMemory()
         installListeners()
+        refreshMicrophones()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         reconcile()
     }
 
-    private var wantsRunning: Bool {
-        if sleeping || suspendedForTest { return false }
-        if forceRunning { return true }
-        switch mode {
-        case .off: return false
-        case .always: return true
-        case .automatic:
-            return hasRecentClient
-        }
+    private var stream: HushMode.Stream {
+        effectiveMode.stream(muted: muted, busy: sleeping || testing, client: hasRecentClient)
     }
+
+    private var wantsRunning: Bool { stream == .cleaned }
 
     /// 3 s hysteresis after the last client leaves
     private var hasRecentClient: Bool {
@@ -122,11 +228,16 @@ final class EngineController: ObservableObject {
     var microphonePermission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
 
     func reconcile() {
+        guard !isHeadless else { return }
         if !wantsRunning {
-            if engine.isRunning { saveAutomaticGain(); engine.stop() }
+            if engine.isRunning {
+                saveAutomaticGain()
+                engine.stop()
+                updateRawMonitor()
+            }
             failures = 0
             updatePassthrough()
-            if let passthroughError { setStatus(.problem(passthroughError)) } else { setStatus(mode == .off ? .off : .waiting) }
+            if let passthroughError { setStatus(.problem(passthroughError)) } else { setStatus(muted || effectiveMode == .off ? .off : .waiting) }
             return
         }
         if engine.isPassingThrough { stopPassthrough() }
@@ -148,16 +259,20 @@ final class EngineController: ObservableObject {
             setStatus(.problem(.microphonePermissionDenied))
             return
         }
-        guard let source = AudioDevices.resolveSource(preferredUID: sourceUID) else {
+        guard let source = selectedSource else {
             setStatus(.problem(.noInputDevice))
             return
         }
         if shm == nil { shm = try? SharedMemory() }
         setStatus(.starting)
         do {
-            let savedGain = UserDefaults.standard.object(forKey: Keys.automaticGain) as? Float ?? Self.defaultAutomaticGainDB
+            let key = Keys.automaticGain + "." + source.uid
+            let savedGain = defaults.object(forKey: key) as? Float ?? Self.defaultAutomaticGainDB
+            startCount = engine.callbackCount
             engine.resetAutomaticGain(to: savedGain)
             try engine.start(.init(inputDevice: source.id, keepAppleDucking: keepAppleDucking), shm: shm?.pointer)
+            gainKey = key
+            lastGainSave = Date()
             sourceName = source.name
             activeDevice = source.id
             watchDevice(source.id)
@@ -180,19 +295,18 @@ final class EngineController: ObservableObject {
     }
 
     private func saveAutomaticGain() {
-        guard voiceLevel == "auto" else { return }
-        UserDefaults.standard.set(engine.automaticGainDB, forKey: Keys.automaticGain)
+        guard voiceLevel == "auto", let gainKey, engine.callbackCount != startCount else { return }
+        defaults.set(engine.automaticGainDB, forKey: gainKey)
     }
 
     private var wantsPassthrough: Bool {
-        mode == .off && !forceRunning && !suspendedForTest && !sleeping && microphonePermission == .authorized
-            && hasRecentClient
+        stream == .direct && microphonePermission == .authorized
     }
 
     /// raw mic only opened if an app listens to Hush Microphone (else macOS orange
     /// indicator stays on forever)
     private func updatePassthrough() {
-        guard wantsPassthrough, let shm, let source = AudioDevices.resolveSource(preferredUID: sourceUID) else {
+        guard wantsPassthrough, let shm, let source = selectedSource else {
             if engine.isPassingThrough { stopPassthrough() }
             passthroughError = nil
             return
@@ -209,7 +323,9 @@ final class EngineController: ObservableObject {
             passthroughError = nil
         } catch {
             log.error("passage direct impossible : \(String(describing: error), privacy: .public)")
-            passthroughError = error as? HushError
+            passthroughActive = false
+            if !popoverVisible { engine.stopRawMonitor() }
+            passthroughError = error as? HushError ?? .voiceProcessingFailed
         }
     }
 
@@ -225,14 +341,16 @@ final class EngineController: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.log.notice("relance : \(reason, privacy: .public)")
-                if self.engine.isRunning { self.engine.stop() }
+                if self.engine.isRunning { self.saveAutomaticGain(); self.engine.stop() }
                 if self.engine.isPassingThrough {
                     try? self.engine.setPassthrough(nil)
                     self.engine.stopRawMonitor()
                     self.passthroughActive = false
                 }
+                self.refreshMicrophones()
                 self.nextRetry = .distantPast
                 self.reconcile()
+                if !self.engine.isRunning { self.updateRawMonitor() }
             }
         }
         restartWork = work
@@ -246,9 +364,9 @@ final class EngineController: ObservableObject {
                 log.notice("apps clientes de Hush Microphone : \(stats.clients)")
                 clientCount = stats.clients
             }
-            if stats.clients > 0 { lastClientSeen = Date() }
+            if stats.clients > 0 { lastClientSeen = Date(); activeTest?.cancel() }
             // the count can stay the same while apps swap so also poll every 2 s
-            if changed || (stats.clients > 0 && Date().timeIntervalSince(lastClientAppsRefresh) > 2) {
+            if popoverVisible && (changed || (stats.clients > 0 && Date().timeIntervalSince(lastClientAppsRefresh) > 2)) {
                 let apps = stats.clients > 0 ? AudioDevices.appsReading(deviceUID: AudioDevices.hushDeviceUID) : []
                 if apps != clientApps { clientApps = apps }
                 lastClientAppsRefresh = Date()
@@ -268,6 +386,7 @@ final class EngineController: ObservableObject {
             } else if Date().timeIntervalSince(lastCallbackProgress) > 1.5 {
                 log.error("plus de callbacks audio : relance")
                 engine.stop()
+                setStatus(.problem(.voiceProcessingFailed))
                 failures += 1
                 nextRetry = Date().addingTimeInterval(1)
             }
@@ -289,6 +408,7 @@ final class EngineController: ObservableObject {
         }
         if let l = AudioPropertyListener(object: sys, selector: kAudioHardwarePropertyServiceRestarted, handler: { [weak self] in
             self?.log.info("coreaudiod a redémarré")
+            self?.refreshMicrophones()
             self?.driverState = DriverInstaller.state
             self?.scheduleRestart(reason: "coreaudiod", delay: 1.5)
         }) { listeners.append(l) }
@@ -297,11 +417,14 @@ final class EngineController: ObservableObject {
         ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.sleeping = true
+                self?.activeTest?.cancel()
+                self?.updateRawMonitor()
                 self?.reconcile()
             }
         }
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.refreshMicrophones()
                 self?.sleeping = false
                 self?.scheduleRestart(reason: "réveil", delay: 1.5)
             }
@@ -310,13 +433,18 @@ final class EngineController: ObservableObject {
 
     private func handleHardwareChange(_ selector: AudioObjectPropertySelector) {
         driverState = DriverInstaller.state
-        guard engine.isRunning || engine.isPassingThrough else { return }
-        if selector == kAudioHardwarePropertyDevices {
-            // restart only if our mic vanished or the preferred mic just showed up
-            let resolved = AudioDevices.resolveSource(preferredUID: sourceUID)?.id
-            guard resolved != activeDevice else { return }
+        let previousOutput = output
+        refreshMicrophones()
+        if selector != kAudioHardwarePropertyDefaultOutputDevice && previousOutput == output {
+            if !engine.isRunning {
+                if engine.isPassingThrough { reconcile() } else { updateRawMonitor() }
+                return
+            }
+            guard selectedSource?.id != activeDevice else { return }
+        } else {
+            applyRoute()
+            return
         }
-        if selector == kAudioHardwarePropertyDefaultInputDevice, !sourceUID.isEmpty { return }
         scheduleRestart(reason: "matériel")
     }
 
@@ -339,12 +467,19 @@ final class EngineController: ObservableObject {
 
     /// "mic" meter only listens to the mic while the popover is open
     var popoverVisible = false {
-        didSet { updateRawMonitor() }
+        didSet {
+            updateRawMonitor()
+            if !popoverVisible && !isHeadless {
+                clientApps = []
+                lastClientAppsRefresh = .distantPast
+            }
+        }
     }
 
     func updateRawMonitor() {
+        guard !isHeadless, !testing else { return }
         if engine.isPassingThrough { return }   // raw unit already used for passthrough
-        guard popoverVisible, let source = AudioDevices.resolveSource(preferredUID: sourceUID),
+        guard popoverVisible, !muted, !sleeping, let source = selectedSource,
               microphonePermission == .authorized else {
             engine.stopRawMonitor()
             return
@@ -367,17 +502,21 @@ final class EngineController: ObservableObject {
 
     func applyPreview(status: Status, clients: [String], source: String, levels: (raw: Float, clean: Float),
                       driverState: DriverInstaller.State = .installed) {
+        output = OutputRoute(id: 1, key: "preview", name: "AirPods Pro")
         self.driverState = driverState
         self.status = status
         clientCount = clients.count
-        clientApps = clients
+        clientApps = clients.map { AudioClient(name: $0, bundle: nil) }
         sourceName = source
         previewLevels = levels
     }
 
     /// line under "Hush" in the menu, the badge next to it carries the state itself
     var statusDetail: String {
-        let users = clientApps.formatted(.list(type: .and))
+        if muted { return String(localized: "No audio sent to apps") }
+        if testing { return String(localized: "Voice test in progress") }
+        if headphones.contains(.bypass) { return String(localized: "Headphones · direct audio") }
+        let users = clientApps.map(\.name).formatted(.list(type: .and))
         switch status {
         case .running where !clientApps.isEmpty: return String(localized: "Used by \(users)")
         case .running where clientCount > 0: return String(localized: "Used by an app")
